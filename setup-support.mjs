@@ -1,0 +1,65 @@
+// 2FLY SUPPORT one-time setup. No credentials are committed.
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { randomBytes, createHash } from 'node:crypto';
+import { createInterface } from 'node:readline/promises';
+const site='2flysupport', db='2fly-support-db', email='owner@2flygalleria.com';
+const npmPath=process.env.npm_execpath || join(dirname(process.execPath),'node_modules','npm','bin','npm-cli.js');
+if (!existsSync(npmPath)) throw Error('Install Node.js LTS with npm, then try again.');
+if (!existsSync('wrangler.toml') || !existsSync('public/index.html') || !existsSync('migrations/0001_init.sql')) throw Error('Run from the extracted 2FLYSUPPORT project folder.');
+function run(args, {quiet=false,input}={}) {
+  const result=spawnSync(process.execPath,[npmPath,...args],{encoding:'utf8',stdio:[input===undefined?'inherit':'pipe',quiet?'pipe':'inherit',quiet?'pipe':'inherit'],input,env:{...process.env,NO_COLOR:'1',CI:'1',NETLIFY_AGENT:'chatgpt'}});
+  if(result.error||result.status!==0) throw Error('Command failed: '+args.slice(0,4).join(' ')+' (check account access and CLI output; no secret is printed here).');
+  return result.stdout||'';
+}
+const w=(args,opt)=>run(['exec','--yes','--package=wrangler@4','--','wrangler',...args],opt);
+const n=(args,opt)=>run(['exec','--yes','--package=netlify-cli','--','netlify',...args],opt);
+const q=s=>"'"+s.replaceAll("'","''")+"'";
+const rl=createInterface({input:process.stdin,output:process.stdout});
+console.log('This provisions only 2fly-support-db and 2fly-support, then updates the existing 2flysupport Netlify site. It can incur normal provider usage charges.');
+const answer=await rl.question('Continue with this deployment? Type YES: ');
+rl.close();
+if(answer!=='YES') process.exit(0);
+console.log('1/6 Authorize Cloudflare and Netlify in the browser.');
+w(['login']); n(['login']);
+console.log('2/6 Create or reuse the support database.');
+let list=JSON.parse(w(['d1','list','--json'],{quiet:true}));
+let found=list.find(x=>x.name===db);
+if(!found){ w(['d1','create',db]); list=JSON.parse(w(['d1','list','--json'],{quiet:true})); found=list.find(x=>x.name===db); }
+const id=found?.uuid||found?.id;
+if(!id||!/^[a-f0-9-]{36}$/i.test(id)) throw Error('Could not identify the support database.');
+const config=readFileSync('wrangler.toml','utf8');
+if(!/name\s*=\s*"2fly-support"/.test(config)||!/database_name\s*=\s*"2fly-support-db"/.test(config)) throw Error('Unexpected Worker configuration.');
+writeFileSync('wrangler.toml',config.replace(/database_id\s*=\s*"[^"]+"/,'database_id = "'+id+'"'));
+w(['d1','migrations','apply',db,'--remote']);
+console.log('3/6 Deploy and secure the Worker.');
+const deployed=w(['deploy'],{quiet:true});
+const worker=deployed.match(/https:\/\/2fly-support\.[a-z0-9.-]+\.workers\.dev/i)?.[0];
+if(!worker) throw Error('Worker deployed or attempted, but URL was not detected. Check the Cloudflare Workers dashboard.');
+const secret=randomBytes(32).toString('hex');
+w(['secret','put','SUPPORT_PROXY_SECRET'],{quiet:true,input:secret+'\n'});
+console.log('4/6 Create owner login if none exists.');
+const getOwner=JSON.parse(w(['d1','execute',db,'--remote','--json','--command',"SELECT email FROM staff WHERE role='owner' AND active=1 LIMIT 1"],{quiet:true}));
+const existing=getOwner[0]?.results?.[0]?.email;
+let key;
+if(!existing){
+  key=randomBytes(32).toString('base64url');
+  const hash=createHash('sha256').update(key).digest('hex');
+  console.log('SAVE THIS OWNER KEY PRIVATELY NOW: '+key);
+  const sql="INSERT INTO staff(email,name,role,department,key_hash,active) VALUES ("+[email,'Owner','owner','All',hash].map(q).join(',')+",1)";
+  w(['d1','execute',db,'--remote','--command',sql],{quiet:true});
+} else console.log('Existing owner preserved: '+existing);
+console.log('5/6 Connect and redeploy your existing Netlify site.');
+n(['env:set','SUPPORT_WORKER_URL',worker,'--site',site,'--context','production','--scope','functions','--force'],{quiet:true});
+n(['env:set','SUPPORT_PROXY_SECRET',secret,'--site',site,'--context','production','--scope','functions','--secret','--force'],{quiet:true});
+n(['deploy','--site',site,'--prod','--dir','public','--functions','netlify/functions']);
+console.log('6/6 Verify that the live API rejects unauthenticated admin requests.');
+const r=await fetch('https://2flysupport.netlify.app/api/admin/tickets',{cache:'no-store'});
+const result=await r.json().catch(()=>({}));
+if(r.status!==401||result.error!=='Sign in first.') throw Error('Live API smoke test did not pass. HTTP '+r.status+'. Do not announce yet.');
+console.log('PASS: API reachable and admin endpoint requires authentication.');
+console.log('Admin: https://2flysupport.netlify.app/admin');
+console.log('Owner email: '+(existing||email));
+if(key) console.log('Private login key (save securely): '+key);
+console.log('Still required: log in, test ticket submission, tracking, staff access and privacy before public launch.');
