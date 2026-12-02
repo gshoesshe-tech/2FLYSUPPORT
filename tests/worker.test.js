@@ -39,3 +39,20 @@ test('owner-only account lifecycle, shared admin access, and session revocation'
  assert.equal((await call(env,'/api/admin/staff',{action:'enable',email:adminEmail},o.cookie)).status,200);
  assert.equal((await call(env,'/api/login',{email:adminEmail,key:a2.data.key})).status,200);
 });
+
+test('unanswered order inquiries without full order form, duplicate protection and priority',async()=>{
+ const env=setup(),concern='I want to order — no reply yet';
+ const inquiry={concern,order:'Name: Sample Buyer\nOrder details:\n10 black boxer shorts'};
+ const created=await call(env,'/api/submit',inquiry);
+ assert.equal(created.status,201);
+ assert.equal(env.sql.prepare('SELECT department,priority,flagged FROM tickets WHERE id=?').get(created.data.id).department,'Customer service');
+ const t=env.sql.prepare('SELECT priority,flagged FROM tickets WHERE id=?').get(created.data.id);
+ assert.equal(t.priority,'Normal');assert.equal(t.flagged,0);
+ assert.deepEqual((await call(env,'/api/submit',inquiry)).data,{duplicate:true});
+ assert.equal((await call(env,'/api/submit',{concern,order:'Random text without buyer identity'})).status,400);
+ const paid=await call(env,'/api/submit',{concern:'Order not yet inputted',order});
+ assert.equal(paid.status,201);
+ assert.equal(env.sql.prepare('SELECT priority FROM tickets WHERE id=?').get(paid.data.id).priority,'High');
+ const tracked=await call(env,'/api/track',{token:created.data.token});
+ assert.equal(tracked.data.concern,concern);assert.equal(tracked.data.order,undefined);
+});
