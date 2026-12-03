@@ -56,3 +56,41 @@ test('unanswered order inquiries without full order form, duplicate protection a
  const tracked=await call(env,'/api/track',{token:created.data.token});
  assert.equal(tracked.data.concern,concern);assert.equal(tracked.data.order,undefined);
 });
+
+test('queue separation, global search, pagination and page clamping after a status change',async()=>{
+ const env=setup(),email='owner@queue.test';
+ env.sql.prepare('INSERT INTO staff(email,name,role,department,key_hash) VALUES (?,?,?,?,?)').run(email,'Owner','owner','All',await hash('test-queue-key'));
+ const session=(await call(env,'/api/login',{email,key:'test-queue-key'})).cookie;
+ const now=Date.now(),insert=env.sql.prepare('INSERT INTO tickets(id,track_hash,fingerprint,customer_key,concern,department,order_text,status,priority,created,updated,public_updated,flagged) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)');
+ function add(id,status,flag=0,concern='Payment not confirmed',priority='Normal',age=0){
+  insert.run(id,'track-'+id,'fingerprint-'+id,'customer-'+id,concern,'Finance','Name: Customer '+id+'\nOrder details: test',status,priority,now-age,now-age,now-age,flag);
+ }
+ for(let i=0;i<27;i++)add('T'+String(i).padStart(2,'0'),'New');
+ add('WAIT','Waiting for customer',0,'Payment not confirmed','Normal',90000000);
+ add('DONE','Resolved');add('SPAM','Spam');add('FLAG','New',1);add('BUY','In progress',0,'I want to order — no reply yet');
+ const get=(q)=>call(env,'/api/admin/tickets?'+new URLSearchParams(q),undefined,session);
+ const first=await get({queue:'All',size:'25'});
+ assert.equal(first.status,200);assert.equal(first.data.total,28);assert.equal(first.data.tickets.length,25);assert.equal(first.data.page,0);assert.equal(first.data.pageSize,25);
+ assert.ok(first.data.tickets.every(t=>['New','In progress'].includes(t.status)&&!t.flagged));
+ const second=await get({queue:'All',size:'25',page:'1'});
+ assert.equal(second.data.tickets.length,3);
+ assert.equal(new Set([...first.data.tickets,...second.data.tickets].map(t=>t.id)).size,28);
+ assert.equal(first.data.queueCounts.waiting,1);assert.equal(first.data.queueCounts.resolved,1);assert.equal(first.data.queueCounts.flagged,1);assert.equal(first.data.queueCounts.main,28);assert.equal(first.data.queueCounts.all_tickets,32);
+ assert.deepEqual((await get({queue:'Waiting for customer'})).data.tickets.map(t=>t.id),['WAIT']);
+ assert.deepEqual((await get({queue:'Resolved'})).data.tickets.map(t=>t.id),['DONE']);
+ assert.deepEqual((await get({queue:'Flagged'})).data.tickets.map(t=>t.id),['FLAG']);
+ assert.deepEqual((await get({queue:'Overdue'})).data.tickets.map(t=>t.id),['WAIT']);
+ assert.deepEqual((await get({queue:'Order inquiries'})).data.tickets.map(t=>t.id),['BUY']);
+ assert.deepEqual((await get({queue:'All tickets',q:'Customer DONE'})).data.tickets.map(t=>t.id),['DONE']);
+ assert.equal((await get({queue:'All',q:'Customer DONE'})).data.total,0);
+ assert.equal((await get({queue:'All',size:'50'})).data.tickets.length,28);
+ const old=second.data.tickets[0];
+ const u={id:old.id,version:old.version,status:'Waiting for customer',priority:old.priority,department:old.department,assigned:'',internal:'Awaiting reply',publicUpdate:'Please reply to our message.'};
+ assert.equal((await call(env,'/api/admin/update',u,session)).status,200);
+ assert.equal((await get({queue:'All'})).data.total,27);
+ assert.equal((await get({queue:'Waiting for customer'})).data.total,2);
+ for(const t of second.data.tickets.slice(1)) env.sql.prepare("UPDATE tickets SET status='Resolved' WHERE id=?").run(t.id);
+ const clamped=await get({queue:'All',size:'25',page:'1'});
+ assert.equal(clamped.data.page,0);assert.equal(clamped.data.total,25);
+ assert.equal((await get({queue:'All',q:"%' OR 1=1 --"})).data.total,0);
+});
