@@ -129,3 +129,26 @@ test('payment-date triage, Manila calendar filters, validation, and staff correc
  assert.equal(JSON.parse(history.data.history[0].details).paymentDateTo,day(-1));
  assert.equal((await call(env,'/api/track',{token:now.data.token})).data.paymentDate,undefined);
 });
+
+
+test('shipment follow-ups require four Manila calendar days, with no bypass by omitting the payment date',async()=>{
+ const env=setup(),day=n=>new Date(Date.now()+8*3600000+n*86400000).toISOString().slice(0,10);
+ const concern='Delayed shipment';
+ for(let n=0;n<=3;n++){
+  const rejected=await call(env,'/api/submit',{concern,order,paymentDate:day(-n)});
+  assert.equal(rejected.status,422);
+  assert.equal(rejected.data.code,'WITHIN_PROCESSING_TIME');
+  assert.equal(rejected.data.paymentAgeDays,n);
+ }
+ assert.equal((await call(env,'/api/submit',{concern,order})).status,400);
+ assert.equal((await call(env,'/api/submit',{concern,order,paymentDate:null})).status,400);
+ assert.equal((await call(env,'/api/submit',{concern,order,paymentDate:day(1)})).status,400);
+ assert.equal(env.sql.prepare('SELECT COUNT(*) AS n FROM tickets').get().n,0);
+ const accepted=await call(env,'/api/submit',{concern,order,paymentDate:day(-4)});
+ assert.equal(accepted.status,201);
+ const refund=await call(env,'/api/submit',{concern:'Refund concern',order,paymentDate:day(0)});
+ assert.equal(refund.status,201);
+ const payment=await call(env,'/api/submit',{concern:'Payment not confirmed',order,paymentDate:day(0)});
+ assert.equal(payment.status,201);
+ assert.equal(env.sql.prepare('SELECT COUNT(*) AS n FROM tickets').get().n,3);
+});
